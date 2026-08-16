@@ -9,7 +9,18 @@ from mlx.nn.layers.distributed import shard_linear
 
 from .activations import swiglu
 from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
+from .cache import KVCache
 from .rope_utils import initialize_rope
+
+# LAB EXPERIMENT (not upstream): use fused residual+RMSNorm when the installed
+# mlx provides it (mx.fast.rms_norm(..., residual=...)); falls back otherwise.
+_HAS_FUSED_RMSNORM = "residual" in (mx.fast.rms_norm.__doc__ or "")
+
+# LAB EXPERIMENT (ws-f, not upstream): fused RoPE(K)+KV-append, only when
+# MLXLM_FUSED_ROPE_KV=1. Inert otherwise.
+from ._fused_rope_kv_lab import fused_rope_kv_enabled as _fused_enabled
+
+_FUSED_ROPE_KV = _fused_enabled()
 
 
 @dataclass
@@ -76,8 +87,17 @@ class Attention(nn.Module):
 
         if cache is not None:
             queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
+            if (
+                _FUSED_ROPE_KV
+                and isinstance(cache, KVCache)
+                and type(self.rope) is nn.RoPE
+            ):
+                # Lab (ws-f): pass unrotated keys; the cache applies RoPE(K)
+                # fused with the append.
+                keys, values = cache.update_and_fetch(keys, values, rope=self.rope)
+            else:
+                keys = self.rope(keys, offset=cache.offset)
+                keys, values = cache.update_and_fetch(keys, values)
         else:
             queries = self.rope(queries)
             keys = self.rope(keys)
@@ -119,6 +139,17 @@ class TransformerBlock(nn.Module):
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
     ) -> mx.array:
+        if _HAS_FUSED_RMSNORM:
+            r = self.self_attn(self.input_layernorm(x), mask, cache)
+            # fused: h = x + r; normed = post_attention_layernorm(h)
+            normed, h = mx.fast.rms_norm(
+                x,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.eps,
+                residual=r,
+            )
+            return h + self.mlp(normed)
+
         r = self.self_attn(self.input_layernorm(x), mask, cache)
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))

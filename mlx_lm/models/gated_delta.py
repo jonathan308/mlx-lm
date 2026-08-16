@@ -19,14 +19,26 @@ def _make_gated_delta_kernel(has_mask=False, vectorized=False):
     if vectorized:
         g_comment = "// g: [B, T, Hv, Dk]"
         g_setup = "auto g_ = g + (b_idx * T * Hv + hv_idx) * Dk;"
-        g_access = "g_[s_idx]"
+        g_hoist = """
+            for (int i = 0; i < n_per_t; ++i) {
+              gt[i] = static_cast<float>(g_[n_per_t * dk_idx + i]);
+            }"""
+        g_decay = "state[r][i] * gt[i]"
         g_advance = "g_ += Hv * Dk;"
     else:
         g_comment = "// g: [B, T, Hv]"
         g_setup = "auto g_ = g + b_idx * T * Hv;"
-        g_access = "g_[hv_idx]"
+        g_hoist = "float gg = static_cast<float>(g_[hv_idx]);"
+        g_decay = "state[r][i] * gg"
         g_advance = "g_ += Hv;"
 
+    # Each thread owns R consecutive Dv rows (R is a template parameter chosen
+    # host-side so that Dv % R == 0) and n_per_t = Dk / 32 columns. Row
+    # blocking amortizes the q/k/g loads across rows and gives the two
+    # dependent simd_sum reductions per row independent work to overlap.
+    # Per-element math (decay -> kv_mem simd_sum -> delta -> update -> out
+    # simd_sum) is identical to the R == 1 formulation, so results are
+    # bit-identical for any R.
     source = f"""
         auto n = thread_position_in_grid.z;
         auto b_idx = n / Hv;
@@ -43,16 +55,17 @@ def _make_gated_delta_kernel(has_mask=False, vectorized=False):
         y += b_idx * T * Hv * Dv + hv_idx * Dv;
 
         auto dk_idx = thread_position_in_threadgroup.x;
-        auto dv_idx = thread_position_in_grid.y;
+        auto dv0 = thread_position_in_grid.y * R;
 
         // state_in, state_out: [B, Hv, Dv, Dk]
-        auto i_state = state_in + (n * Dv + dv_idx) * Dk;
-        auto o_state = state_out + (n * Dv + dv_idx) * Dk;
+        auto i_state = state_in + (n * Dv + dv0) * Dk + n_per_t * dk_idx;
+        auto o_state = state_out + (n * Dv + dv0) * Dk + n_per_t * dk_idx;
 
-        float state[n_per_t];
-        for (int i = 0; i < n_per_t; ++i) {{
-          auto s_idx = n_per_t * dk_idx + i;
-          state[i] = static_cast<float>(i_state[s_idx]);
+        float state[R][n_per_t];
+        for (int r = 0; r < R; ++r) {{
+          for (int i = 0; i < n_per_t; ++i) {{
+            state[r][i] = static_cast<float>(i_state[r * Dk + i]);
+          }}
         }}
 
         {g_comment}
@@ -61,28 +74,41 @@ def _make_gated_delta_kernel(has_mask=False, vectorized=False):
 
         for (int t = 0; t < T; ++t) {{
           if ({mask_source}) {{
-            float kv_mem = 0.0f;
+            // Hoist q/k/g/beta loads shared by all R rows
+            float kk[n_per_t];
+            float qq[n_per_t];
+            {"float gt[n_per_t];" if vectorized else ""}
             for (int i = 0; i < n_per_t; ++i) {{
-              auto s_idx = n_per_t * dk_idx + i;
-              state[i] = state[i] * {g_access};
-              kv_mem += state[i] * k_[s_idx];
+              kk[i] = static_cast<float>(k_[n_per_t * dk_idx + i]);
+              qq[i] = static_cast<float>(q_[n_per_t * dk_idx + i]);
             }}
-            kv_mem = simd_sum(kv_mem);
+            {g_hoist}
+            float bb = static_cast<float>(beta_[hv_idx]);
 
-            auto delta = (v_[dv_idx] - kv_mem) * beta_[hv_idx];
+            for (int r = 0; r < R; ++r) {{
+              float kv_mem = 0.0f;
+              for (int i = 0; i < n_per_t; ++i) {{
+                state[r][i] = {g_decay};
+                kv_mem += state[r][i] * kk[i];
+              }}
+              kv_mem = simd_sum(kv_mem);
 
-            float out = 0.0f;
-            for (int i = 0; i < n_per_t; ++i) {{
-              auto s_idx = n_per_t * dk_idx + i;
-              state[i] = state[i] + k_[s_idx] * delta;
-              out += state[i] * q_[s_idx];
-            }}
-            out = simd_sum(out);
-            if (thread_index_in_simdgroup == 0) {{
-              y[dv_idx] = static_cast<InT>(out);
+              auto delta = (static_cast<float>(v_[dv0 + r]) - kv_mem) * bb;
+
+              float out = 0.0f;
+              for (int i = 0; i < n_per_t; ++i) {{
+                state[r][i] = state[r][i] + kk[i] * delta;
+                out += state[r][i] * qq[i];
+              }}
+              out = simd_sum(out);
+              if (thread_index_in_simdgroup == 0) {{
+                y[dv0 + r] = static_cast<InT>(out);
+              }}
             }}
           }} else {{
-            y[dv_idx] = static_cast<InT>(0);
+            for (int r = 0; r < R; ++r) {{
+              y[dv0 + r] = static_cast<InT>(0);
+            }}
           }}
           // Increment data pointers to next time step
           q_ += Hk * Dk;
@@ -92,9 +118,10 @@ def _make_gated_delta_kernel(has_mask=False, vectorized=False):
           {g_advance}
           beta_ += Hv;
         }}
-        for (int i = 0; i < n_per_t; ++i) {{
-          auto s_idx = n_per_t * dk_idx + i;
-          o_state[s_idx] = static_cast<StT>(state[i]);
+        for (int r = 0; r < R; ++r) {{
+          for (int i = 0; i < n_per_t; ++i) {{
+            o_state[r * Dk + i] = static_cast<StT>(state[r][i]);
+          }}
         }}
     """
     inputs = ["q", "k", "v", "g", "beta", "state_in", "T"]
@@ -194,6 +221,11 @@ def gated_delta_kernel(
             kernel = _gated_delta_kernel_masked
             inputs.append(mask)
 
+    # Rows-per-thread: more ILP across the two dependent simd_sum reductions
+    # per row; bit-identical for any R (per-element math order is unchanged).
+    R = 4 if Dv % 4 == 0 else (2 if Dv % 2 == 0 else 1)
+    tg_y = 2 if (Dv // R) % 2 == 0 else 1
+
     return kernel(
         inputs=inputs,
         template=[
@@ -203,9 +235,10 @@ def gated_delta_kernel(
             ("Dv", Dv),
             ("Hk", Hk),
             ("Hv", Hv),
+            ("R", R),
         ],
-        grid=(32, Dv, B * Hv),
-        threadgroup=(32, 4, 1),
+        grid=(32, Dv // R, B * Hv),
+        threadgroup=(32, tg_y, 1),
         output_shapes=[(B, T, Hv, Dv), state.shape],
         output_dtypes=[input_type, state_type],
     )
