@@ -221,7 +221,10 @@ def apply_top_p(logprobs: mx.array, top_p: float) -> mx.array:
         token selected based on the top-p criterion.
     """
     sorted_logprobs = mx.sort(logprobs, axis=-1)
-    sorted_probs = mx.exp(sorted_logprobs.astype(mx.float32))
+    # softmax instead of exp: identical when the input is true logprobs, but
+    # also correct on raw (unnormalized) logits since softmax is shift-invariant
+    # and cannot overflow the way exp can.
+    sorted_probs = mx.softmax(sorted_logprobs.astype(mx.float32), axis=-1)
     mass_above = mx.cumsum(sorted_probs, axis=-1, reverse=True, inclusive=False)
     total_mass = mass_above[..., :1] + sorted_probs[..., :1]
     num_dropped = (mass_above >= top_p * total_mass).sum(axis=-1, keepdims=True)

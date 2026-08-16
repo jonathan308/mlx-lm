@@ -9,6 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map, tree_reduce, tree_unflatten
 
+from . import _fused_rope_kv_lab
 from .base import create_causal_mask
 
 
@@ -344,7 +345,7 @@ class KVCache(_BaseCache):
         self.values = None
         self.offset = 0
 
-    def update_and_fetch(self, keys, values):
+    def update_and_fetch(self, keys, values, rope=None):
         prev = self.offset
         if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
             B, n_kv_heads, _, k_head_dim = keys.shape
@@ -364,6 +365,17 @@ class KVCache(_BaseCache):
                 self.keys, self.values = new_k, new_v
 
         self.offset += keys.shape[2]
+        if rope is not None:
+            # Lab (ws-f, MLXLM_FUSED_ROPE_KV=1): fused RoPE(K) + KV append.
+            # `keys` is the unrotated tensor in this case.
+            if keys.shape[2] == 1 and _fused_rope_kv_lab.try_fused_append(
+                self, keys, values, prev, rope
+            ):
+                return (
+                    self.keys[..., : self.offset, :],
+                    self.values[..., : self.offset, :],
+                )
+            keys = rope(keys, offset=prev)
         self.keys[..., prev : self.offset, :] = keys
         self.values[..., prev : self.offset, :] = values
         return self.keys_and_values()
