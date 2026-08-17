@@ -8,7 +8,19 @@ import mlx.nn as nn
 
 from .activations import swiglu
 from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
+from .cache import KVCache
 from .switch_layers import SwitchGLU
+
+# LAB EXPERIMENT (ws-f, not upstream): decode-path fused ops through the omlx
+# decode_fast extension (ports of mlx#4294/#4295/#4297). Each wrapper keeps
+# its own shape predicate and composed fallback; MLXLM_DECODE_FAST=0 and
+# MLXLM_FUSED_ROPE_KV=0 (default) gate the lab paths.
+from . import _decode_fast_lab as _decode_fast
+from ._fused_rope_kv_lab import fused_rope_kv_enabled as _fused_rope_kv_enabled
+
+_HAS_LAB_RMSNORM = _decode_fast.available()
+_HAS_LAB_SDPA = _decode_fast.available()
+_FUSED_ROPE_KV = _fused_rope_kv_enabled()
 
 
 @dataclass
@@ -83,15 +95,34 @@ class Attention(nn.Module):
 
         if cache is not None:
             queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
+            if (
+                _FUSED_ROPE_KV
+                and isinstance(cache, KVCache)
+                and type(self.rope) is nn.RoPE
+            ):
+                # Lab (ws-f): pass unrotated keys; the cache applies RoPE(K)
+                # fused with the append.
+                keys, values = cache.update_and_fetch(keys, values, rope=self.rope)
+            else:
+                keys = self.rope(keys, offset=cache.offset)
+                keys, values = cache.update_and_fetch(keys, values)
         else:
             queries = self.rope(queries)
             keys = self.rope(keys)
 
-        output = scaled_dot_product_attention(
-            queries, keys, values, cache=cache, scale=self.scale, mask=mask
-        )
+        if (
+            _HAS_LAB_SDPA
+            and L == 1
+            and mask is None
+            and (cache is None or isinstance(cache, KVCache))
+        ):
+            # Lab (ws-f): single-token decode SDPA through the omlx
+            # decode_fast kernels (#4294 port); L==1 needs no causal mask.
+            output = _decode_fast.sdpa_decode(queries, keys, values, self.scale)
+        else:
+            output = scaled_dot_product_attention(
+                queries, keys, values, cache=cache, scale=self.scale, mask=mask
+            )
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
 
@@ -164,6 +195,18 @@ class Qwen3MoeDecoderLayer(nn.Module):
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
     ) -> mx.array:
+        if _HAS_LAB_RMSNORM:
+            r = self.self_attn(self.input_layernorm(x), mask, cache)
+            # Lab (ws-f): fused h = x + r + post_attention_layernorm(h) in one
+            # dispatch via the omlx decode_fast primitive (#4295 port).
+            normed, h = _decode_fast.rms_norm_residual(
+                r,
+                self.post_attention_layernorm.weight,
+                x,
+                self.post_attention_layernorm.eps,
+            )
+            return h + self.mlp(normed)
+
         r = self.self_attn(self.input_layernorm(x), mask, cache)
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))

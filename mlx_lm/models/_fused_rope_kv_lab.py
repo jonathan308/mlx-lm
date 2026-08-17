@@ -16,6 +16,8 @@ import os
 
 import mlx.core as mx
 
+from . import _decode_fast_lab
+
 _ENABLED = os.environ.get("MLXLM_FUSED_ROPE_KV", "0") == "1"
 _BUILTIN = hasattr(mx.fast, "rope_kv_append")
 
@@ -138,6 +140,13 @@ def try_fused_append(cache, keys, values, prev, rope):
     """
     if not _ENABLED:
         return False
+    if _decode_fast_lab.available():
+        # Preferred backend: omlx decode_fast native primitive (#4297 port) —
+        # a proper primitive, no const_cast, no forced mid-graph eval.
+        cache.keys, cache.values = _decode_fast_lab.rope_kv_append(
+            keys, values, cache.keys, cache.values, prev, rope
+        )
+        return True
     if _BUILTIN:
         cache.keys, cache.values = mx.fast.rope_kv_append(
             keys,
