@@ -12,9 +12,15 @@ from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_atten
 from .cache import KVCache
 from .rope_utils import initialize_rope
 
-# LAB EXPERIMENT (not upstream): use fused residual+RMSNorm when the installed
-# mlx provides it (mx.fast.rms_norm(..., residual=...)); falls back otherwise.
+# LAB EXPERIMENT (not upstream): use fused residual+RMSNorm when available —
+# either the installed mlx provides it (mx.fast.rms_norm(..., residual=...))
+# or the omlx decode_fast extension does (#4295 port via _decode_fast_lab).
 _HAS_FUSED_RMSNORM = "residual" in (mx.fast.rms_norm.__doc__ or "")
+
+from . import _decode_fast_lab as _decode_fast
+
+_HAS_LAB_RMSNORM = _decode_fast.available()
+_HAS_LAB_SDPA = _decode_fast.available()
 
 # LAB EXPERIMENT (ws-f, not upstream): fused RoPE(K)+KV-append, only when
 # MLXLM_FUSED_ROPE_KV=1. Inert otherwise.
@@ -113,9 +119,20 @@ class Attention(nn.Module):
             queries = self.rope(queries)
             keys = self.rope(keys)
 
-        output = scaled_dot_product_attention(
-            queries, keys, values, cache=cache, scale=self.scale, mask=mask
-        )
+        if (
+            _HAS_LAB_SDPA
+            and L == 1
+            and mask is None
+            and (cache is None or isinstance(cache, KVCache))
+        ):
+            # Lab (ws-f): single-token decode SDPA through the omlx
+            # decode_fast kernels (#4294 port); unsupported layouts fall
+            # back inside. L==1 only: no causal masking is needed there.
+            output = _decode_fast.sdpa_decode(queries, keys, values, self.scale)
+        else:
+            output = scaled_dot_product_attention(
+                queries, keys, values, cache=cache, scale=self.scale, mask=mask
+            )
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
 
@@ -158,6 +175,17 @@ class TransformerBlock(nn.Module):
                 self.post_attention_layernorm.weight,
                 self.post_attention_layernorm.eps,
                 residual=r,
+            )
+            return h + self.mlp(normed)
+
+        if _HAS_LAB_RMSNORM:
+            r = self.self_attn(self.input_layernorm(x), mask, cache)
+            # Same fusion through the omlx decode_fast primitive (#4295 port).
+            normed, h = _decode_fast.rms_norm_residual(
+                r,
+                self.post_attention_layernorm.weight,
+                x,
+                self.post_attention_layernorm.eps,
             )
             return h + self.mlp(normed)
 
